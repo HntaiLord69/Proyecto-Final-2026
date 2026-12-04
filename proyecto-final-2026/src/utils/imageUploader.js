@@ -2,9 +2,10 @@
  * Servicio de subida automática de archivos multimedia arrastrados (Drag & Drop),
  * pegados (Ctrl+V) o seleccionados desde cámara/galería.
  *
- * Optimiza imágenes pesadas en el navegador (<canvas>) para que nunca excedan
- * el límite de transporte serverless y las sube vía /api/upload (Vercel Serverless
- * Function en producción + middleware local en Vite) con doble proveedor redundante.
+ * Convierte la imagen optimizada en memoria a JSON Base64 antes de enviarla a
+ * /api/upload para evitar errores "Failed to fetch" causados por cierres de
+ * stream HTTP/2 o manejadores de archivo móviles (ERR_UPLOAD_FILE_CHANGED),
+ * con reintento automático ante microcortes de red.
  */
 
 const ALLOWED_MIME_TYPES = [
@@ -17,8 +18,8 @@ const ALLOWED_MIME_TYPES = [
   'image/bmp',
 ]
 
-const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024 // 15 MB para fotos (se comprimen en cliente)
-const MAX_SERVERLESS_BYTES = 4.3 * 1024 * 1024 // Límite seguro de envío binario (< 4.5 MB Vercel)
+const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024 // 15 MB para fotos crudas (se comprimen en cliente)
+const MAX_UPLOAD_BINARY_BYTES = 2.9 * 1024 * 1024 // < 3.9 MB en JSON Base64 (bajo el límite de 4.5 MB de Vercel)
 
 export function validateImageFile(file) {
   if (!file) {
@@ -36,10 +37,10 @@ export function validateImageFile(file) {
       error: 'La imagen supera el límite máximo de 15 MB.',
     }
   }
-  if (file.type === 'image/gif' && file.size > MAX_SERVERLESS_BYTES) {
+  if (file.type === 'image/gif' && file.size > MAX_UPLOAD_BINARY_BYTES) {
     return {
       valid: false,
-      error: 'Los GIFs animados deben pesar menos de 4.3 MB.',
+      error: 'Los GIFs animados deben pesar menos de 2.9 MB.',
     }
   }
   return { valid: true }
@@ -84,20 +85,12 @@ function renderCompressedPass(img, maxDim, outType, quality, originalName) {
   })
 }
 
-/**
- * Optimiza imágenes grandes (por ejemplo fotos tomadas desde la cámara de un celular)
- * redimensionando a máx. 1600px y asegurando que queden por debajo de 4.3 MB.
- */
 async function optimizeImageIfNeeded(file) {
-  if (
-    !file ||
-    file.type === 'image/gif' ||
-    file.type === 'image/svg+xml'
-  ) {
+  if (!file || file.type === 'image/gif' || file.type === 'image/svg+xml') {
     return file
   }
 
-  if (file.size < 420 * 1024) {
+  if (file.size < 350 * 1024) {
     return file
   }
 
@@ -109,14 +102,14 @@ async function optimizeImageIfNeeded(file) {
       URL.revokeObjectURL(objectUrl)
       const outType = file.type === 'image/png' ? 'image/webp' : 'image/jpeg'
 
-      const pass1 = await renderCompressedPass(img, 1600, outType, 0.84, file.name)
-      if (pass1 && pass1.size <= MAX_SERVERLESS_BYTES) {
+      const pass1 = await renderCompressedPass(img, 1440, outType, 0.82, file.name)
+      if (pass1 && pass1.size <= MAX_UPLOAD_BINARY_BYTES) {
         resolve(pass1.size < file.size ? pass1 : file)
         return
       }
 
-      const pass2 = await renderCompressedPass(img, 1280, 'image/jpeg', 0.72, file.name)
-      if (pass2 && pass2.size <= MAX_SERVERLESS_BYTES) {
+      const pass2 = await renderCompressedPass(img, 1120, 'image/jpeg', 0.72, file.name)
+      if (pass2 && pass2.size <= MAX_UPLOAD_BINARY_BYTES) {
         resolve(pass2)
         return
       }
@@ -133,9 +126,63 @@ async function optimizeImageIfNeeded(file) {
   })
 }
 
-/**
- * Sube un archivo local mediante /api/upload y devuelve la URL pública `https://...` resultante.
- */
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = String(reader.result || '')
+      const commaIdx = result.indexOf(',')
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result)
+    }
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function postUploadJsonWithRetry(bodyJson) {
+  let lastError = null
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch('/api/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: bodyJson,
+      })
+
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+
+      if (response.ok && payload?.url && /^https?:\/\//i.test(payload.url)) {
+        return payload.url.trim()
+      }
+
+      lastError = new Error(
+        payload?.error || `Error HTTP ${response.status} al subir la imagen.`,
+      )
+    } catch (err) {
+      lastError = err
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450))
+      }
+    }
+  }
+
+  if (lastError && /failed to fetch/i.test(String(lastError.message || ''))) {
+    throw new Error(
+      'No se pudo conectar con /api/upload. Recarga la página con Ctrl+F5 e inténtalo de nuevo.',
+    )
+  }
+
+  throw lastError || new Error('No se pudo subir la imagen al servidor multimedia.')
+}
+
 export async function uploadImageFileToCloud(rawFile) {
   const check = validateImageFile(rawFile)
   if (!check.valid) {
@@ -144,31 +191,16 @@ export async function uploadImageFileToCloud(rawFile) {
 
   const file = await optimizeImageIfNeeded(rawFile)
 
-  if (file.size > MAX_SERVERLESS_BYTES) {
-    throw new Error('El archivo es demasiado pesado para subirse (máx. 4.3 MB comprimido).')
+  if (file.size > MAX_UPLOAD_BINARY_BYTES) {
+    throw new Error('La imagen es demasiado pesada para subirse (máx. 2.9 MB comprimida).')
   }
 
-  const response = await fetch('/api/upload', {
-    method: 'POST',
-    headers: {
-      'Content-Type': file.type || 'image/jpeg',
-      'X-Filename': encodeURIComponent(file.name || 'imagen.jpg'),
-    },
-    body: file,
+  const base64 = await fileToBase64(file)
+  const bodyJson = JSON.stringify({
+    filename: file.name || 'imagen.jpg',
+    mimeType: file.type || 'image/jpeg',
+    base64,
   })
 
-  let payload = null
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
-  if (!response.ok || !payload?.url || !/^https?:\/\//i.test(payload.url)) {
-    throw new Error(
-      payload?.error || 'No se pudo subir la imagen al servidor multimedia.',
-    )
-  }
-
-  return payload.url.trim()
+  return postUploadJsonWithRetry(bodyJson)
 }

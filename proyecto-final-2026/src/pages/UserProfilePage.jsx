@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { getSubforums } from '../services/subforumsService'
+import { mapWithConcurrency } from '../services/apiClient'
 import {
   getPostsBySubforum,
   updatePost,
@@ -78,15 +79,13 @@ export default function UserProfilePage({
       const subList = subRes.data || []
 
       // 2. Consultar los posts de cada subforo y filtrar por el autor (case-insensitive)
-      const allPostResponses = await Promise.all(
-        subList.map((s) =>
-          getPostsBySubforum(s.name, {
-            page: 1,
-            limit: 50,
-            sortBy: 'date',
-            order: 'desc',
-          }).catch(() => ({ data: [] })),
-        ),
+      const allPostResponses = await mapWithConcurrency(subList, 6, (s) =>
+        getPostsBySubforum(s.name, {
+          page: 1,
+          limit: 50,
+          sortBy: 'date',
+          order: 'desc',
+        }).catch(() => ({ data: [] })),
       )
 
       const targetLower = (authorName || '').trim().toLowerCase()

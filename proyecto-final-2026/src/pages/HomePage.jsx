@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { getSubforums } from '../services/subforumsService'
+import { mapWithConcurrency } from '../services/apiClient'
 import {
   getPostsBySubforum,
   createPost,
@@ -88,15 +89,13 @@ export default function HomePage({
         if (onSubforumsLoaded) onSubforumsLoaded(allSubs)
 
         if (allSubs.length > 0) {
-          const postLists = await Promise.all(
-            allSubs.map((s) =>
-              getPostsBySubforum(s.name, {
-                page: 1,
-                limit: 50,
-                sortBy: 'date',
-                order: 'desc',
-              }).catch(() => ({ data: [] })),
-            ),
+          const postLists = await mapWithConcurrency(allSubs, 6, (s) =>
+            getPostsBySubforum(s.name, {
+              page: 1,
+              limit: 50,
+              sortBy: 'date',
+              order: 'desc',
+            }).catch(() => ({ data: [] })),
           )
           const merged = postLists
             .flatMap((r) => r.data || [])

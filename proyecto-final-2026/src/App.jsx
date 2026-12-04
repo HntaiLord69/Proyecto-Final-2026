@@ -21,6 +21,7 @@ import PostDetailPage from './pages/PostDetailPage'
 import UserProfilePage from './pages/UserProfilePage'
 import { getSubforums, createSubforum } from './services/subforumsService'
 import { createPost, getPostsBySubforum } from './services/postsService'
+import { mapWithConcurrency } from './services/apiClient'
 import {
   getSavedBookmarks,
   getSavedTheme,
@@ -151,15 +152,13 @@ export default function App() {
       setSidebarSubforums(list)
 
       if (list.length > 0) {
-        const postLists = await Promise.all(
-          list.map((s) =>
-            getPostsBySubforum(s.name, {
-              page: 1,
-              limit: 20,
-              sortBy: 'date',
-              order: 'desc',
-            }).catch(() => ({ data: [] })),
-          ),
+        const postLists = await mapWithConcurrency(list, 6, (s) =>
+          getPostsBySubforum(s.name, {
+            page: 1,
+            limit: 20,
+            sortBy: 'date',
+            order: 'desc',
+          }).catch(() => ({ data: [] })),
         )
         const merged = postLists
           .flatMap((r) => r.data || [])
@@ -172,18 +171,20 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (route.view === 'home' && refreshTrigger === 0) return
     loadSidebarAndRecent()
-  }, [loadSidebarAndRecent, refreshTrigger])
+  }, [loadSidebarAndRecent, refreshTrigger, route.view])
 
-  // Sincronización silenciosa en segundo plano cada 25s para uso multi-usuario simultáneo
+  // Sincronización silenciosa en segundo plano cada 25s cuando no estamos ya en HomePage
   useEffect(() => {
+    if (route.view === 'home') return undefined
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') {
         loadSidebarAndRecent()
       }
     }, 25000)
     return () => clearInterval(interval)
-  }, [loadSidebarAndRecent])
+  }, [loadSidebarAndRecent, route.view])
 
   // Calcular lista de autores con su conteo de posts y Karma Neto para Podio y Perfiles 1-Clic
   const activeAuthors = useMemo(() => {

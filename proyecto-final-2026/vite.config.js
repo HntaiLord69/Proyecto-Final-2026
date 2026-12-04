@@ -1,18 +1,23 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import uploadHandler from './api/upload.js'
+import backendProxyHandler from './api/backend.js'
 
-function localUploadApiPlugin() {
+function localServerlessApiPlugin() {
   const middleware = (req, res, next) => {
     if (req.url && req.url.startsWith('/api/upload')) {
       uploadHandler(req, res)
+      return
+    }
+    if (req.url && req.url.startsWith('/api/backend')) {
+      backendProxyHandler(req, res)
       return
     }
     next()
   }
 
   return {
-    name: 'local-upload-api-middleware',
+    name: 'local-serverless-api-middleware',
     configureServer(server) {
       server.middlewares.use(middleware)
     },
@@ -24,5 +29,5 @@ function localUploadApiPlugin() {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), localUploadApiPlugin()],
+  plugins: [react(), localServerlessApiPlugin()],
 })
